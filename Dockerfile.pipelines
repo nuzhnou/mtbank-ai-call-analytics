@@ -1,0 +1,5 @@
+FROM ghcr.io/open-webui/pipelines:main
+
+COPY pipeline.py /app/pipelines/mtbank_call_analytics.py
+ENV PIPELINES_URLS=file:///app/pipelines/mtbank_call_analytics.py
+

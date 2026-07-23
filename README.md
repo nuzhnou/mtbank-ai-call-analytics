@@ -1,304 +1,247 @@
-# 🏦 MTBank — AI Engineer: Тестовое задание
+# MTBank AI Call Analytics
 
-> **Вакансия:** AI Engineer — AI-агенты и речевая аналитика контакт-центра  
-> **Уровень:** Middle / Senior  
-> **Срок выполнения:** 3–5 рабочих дней
+Прототип для транскрибации русскоязычных звонков контакт-центра и параллельного анализа четырьмя специализированными агентами.
 
----
+**Статус:** API, OpenWebUI Pipeline, Docker Compose, интерфейс, тестовая выборка и WER-оценка реализованы.
+**Модель ASR:** `faster-whisper medium`, CPU INT8.
+**Лицензия:** MIT.
 
-## 📋 Содержание
+## Что работает
 
-- [Как начать](#-как-начать)
-- [Контекст](#контекст)
-- [Что нужно построить](#что-нужно-построить)
-- [Технический стек](#технический-стек)
-- [Критерии оценки](#критерии-оценки)
-- [Как сдать работу](#как-сдать-работу)
-- [Тестовые данные](#тестовые-данные)
-- [FAQ](#faq)
+- загрузка WAV, MP3, OGG, M4A и FLAC через `POST /analyze`;
+- безопасная загрузка прямого публичного HTTPS URL;
+- русский ASR с таймкодами и VAD;
+- базовое разделение ролей `Оператор` / `Клиент`;
+- четыре независимых агента:
+  - классификация темы и приоритета;
+  - оценка качества разговора;
+  - compliance-проверка;
+  - резюме и action items;
+- параллельная fan-out/fan-in оркестрация;
+- OpenWebUI Pipeline с моделью `MTBank: Анализ звонка`;
+- JSON-логи старта, результата, режима и времени каждого агента;
+- локальный OpenWebUI + Ollama без платных API;
+- детерминированный fallback при недоступности LLM;
+- 16 автоматических тестов;
+- пять русскоязычных аудиофайлов общей длительностью более шести минут.
 
----
+## Архитектура
 
-## 🚀 Как начать
+```mermaid
+flowchart LR
+    U[OpenWebUI / REST / Demo UI] --> I[Input validation]
+    I --> A[faster-whisper medium]
+    A --> D[Basic diarization]
+    D --> S[Async supervisor]
+    S --> C[Classifier]
+    S --> Q[Quality]
+    S --> P[Compliance]
+    S --> M[Summarizer]
+    C --> R[Pydantic result]
+    Q --> R
+    P --> R
+    M --> R
+```
 
-1. Нажмите зелёную кнопку **«Use this template» → «Create a new repository»** вверху этой страницы
-2. Создайте **публичный** репозиторий под своим аккаунтом (структура и тестовые аудио скопируются автоматически)
-3. Реализуйте решение в своём репозитории
-4. Задеплойте демо и отправьте ссылки — см. [Как сдать работу](#как-сдать-работу)
+`AnalysisService` владеет сценарием ASR → диаризация → агенты. FastAPI и `pipeline.py` остаются тонкими адаптерами.
 
-> ⚠️ Не делайте fork — используйте именно template. Форки видны в графе исходного репозитория, а ваше решение должно быть независимым.
+### Почему собственный supervisor, а не LangGraph
 
----
+Граф фиксирован: один fan-out на четыре независимых агента и один fan-in. Здесь нет циклов, human-in-the-loop или долговременного состояния. `asyncio.gather` делает поток короче, прозрачнее и проще для тестирования. Если появятся повторные запросы, маршрутизация или эскалация, supervisor можно заменить на LangGraph без изменения агентов и API.
 
-## Контекст
+### LLM и бесплатный режим
 
-Контакт-центр МТБанка обрабатывает тысячи звонков ежедневно. Операторы работают со сложными банковскими продуктами, а супервайзеры вручную проверяют качество обслуживания.
+По умолчанию Docker Compose поднимает Ollama с `qwen2.5:3b`, OpenAI-compatible endpoint которого доступен по `/v1`. Все ответы проходят Pydantic-валидацию.
 
-**Ваша задача** — создать прототип системы, которая:
-1. Автоматически транскрибирует записи звонков (ASR)
-2. Анализирует их с помощью LLM-агентов
-3. Предоставляет аналитику через веб-интерфейс на базе **OpenWebUI Pipelines**
+Если LLM недоступна или вернула неверный JSON, агент выполняет детерминированный fallback. В ответе это видно:
 
----
-
-## Что нужно построить
-
-### Компонент 1 — ASR Pipeline (транскрибация)
-
-OpenWebUI Pipeline, который принимает аудиофайл (загрузка через чат или URL) и возвращает структурированный транскрипт.
-
-**Требования:**
-- Использовать `faster-whisper` или `openai-whisper` (модель `medium` или выше)
-- Поддержать форматы: WAV, MP3, OGG (минимум два)
-- Базовая диаризация: разделить транскрипт на `Оператор` / `Клиент`
-- Возвращать результат с временны́ми метками + спикер + текст
-
-**Пример вывода:**
 ```json
-[
-  { "speaker": "Оператор", "start": 0.0,  "end": 4.2,  "text": "Добрый день, МТБанк, меня зовут Анна." },
-  { "speaker": "Клиент",   "start": 4.5,  "end": 8.1,  "text": "Здравствуйте, хочу узнать про кредит." }
-]
+{
+  "meta": {
+    "mode": "degraded",
+    "degraded_agents": ["classifier", "quality"]
+  }
+}
 ```
 
----
+Fallback нужен для отказоустойчивости и тестов. Он не выдаётся за LLM-анализ.
 
-### Компонент 2 — Multi-Agent аналитика
+## Быстрый старт
 
-Система из **минимум 4 агентов**, оркестрованных через OpenWebUI Pipeline:
+### Полный стек: OpenWebUI + Pipelines + Whisper + Ollama
 
-| Агент | Задача |
-|---|---|
-| 🏷️ **Классификатор** | Тематика обращения (кредиты / карты / переводы / жалобы) + приоритет |
-| ⭐ **Агент качества** | Чеклист оператора: приветствие, выявление потребности, решение, прощание |
-| 🛡️ **Compliance** | Запрещённые фразы, обязательные disclaimers, корректность предложений |
-| 📝 **Суммаризатор** | Краткое резюме (3–5 предложений) + список action items |
-
-Оркестрацию реализуйте через OpenWebUI Pipeline (LangGraph или собственный Supervisor-паттерн). **Обоснуйте выбор** в README вашего репозитория.
-
----
-
-### Компонент 3 — Веб-интерфейс и API
-
-**OpenWebUI чат:** пользователь загружает аудио → получает полный анализ в чате.
-
-**REST API:**
-```
-POST /analyze
-Content-Type: multipart/form-data
-Body: file=<audio> или { "url": "https://..." }
+```bash
+cp .env.example .env
+docker compose up --build
 ```
 
-**Структура JSON-ответа:**
+После запуска:
+
+- OpenWebUI: <http://localhost:3000>
+- demo UI: <http://localhost:8000>
+- Swagger: <http://localhost:8000/docs>
+- Pipelines API: <http://localhost:9099>
+
+Первый ASR-запрос скачивает модель `medium`. Первый запуск Ollama скачивает `qwen2.5:3b`.
+
+### Только API для разработки
+
+```bash
+uv sync --extra dev --extra asr
+uv run uvicorn mtbank_ai.api.main:app --reload
+```
+
+## REST API
+
+Файл:
+
+```bash
+curl -F file=@test_data/audio/card_block_8khz.wav \
+  http://localhost:8000/analyze
+```
+
+Публичная HTTPS-ссылка:
+
+```bash
+curl -F url=https://example.org/call.ogg \
+  http://localhost:8000/analyze
+```
+
+Ответ:
+
 ```json
 {
   "transcript": [
-    { "speaker": "Оператор", "start": 0.0, "end": 4.2, "text": "..." }
+    {
+      "speaker": "Оператор",
+      "start": 0.0,
+      "end": 2.4,
+      "text": "Добрый день, МТБанк."
+    }
   ],
-  "classification": { "topic": "кредиты", "priority": "medium" },
+  "classification": {
+    "topic": "кредиты",
+    "priority": "low",
+    "rationale": "..."
+  },
   "quality_score": {
-    "total": 78,
+    "total": 100,
     "checklist": {
       "greeting": true,
       "need_detection": true,
       "solution_provided": true,
-      "farewell": false
-    }
+      "farewell": true
+    },
+    "feedback": []
   },
-  "compliance": { "passed": true, "issues": [] },
-  "summary": "Клиент обратился по вопросу...",
-  "action_items": ["Отправить КП на email клиента"]
+  "compliance": {
+    "passed": true,
+    "issues": []
+  },
+  "summary": "Клиент уточнил условия кредита.",
+  "action_items": ["Отправить инструкцию по email."],
+  "diarization": {
+    "method": "turn-taking-heuristic",
+    "confidence": 0.55,
+    "limitation": "Role labels are not biometric speaker identification."
+  },
+  "meta": {
+    "mode": "llm",
+    "degraded_agents": []
+  }
 }
 ```
 
----
+## OpenWebUI Pipeline
 
-## Технический стек
+`pipeline.py` следует текущему контракту OpenWebUI Pipelines:
 
-| Область | Требование |
-|---|---|
-| **AI-платформа** | OpenWebUI Pipelines — **обязательно** |
-| **ASR** | faster-whisper или openai-whisper |
-| **LLM** | Любая OpenAI-совместимая модель (обоснуйте выбор) |
-| **Backend** | Python 3.11+, FastAPI |
-| **Контейнеризация** | Docker Compose — `docker compose up` поднимает весь стек |
-| **Тесты** | pytest: unit-тест на каждого агента + интеграционный тест pipeline |
-| **Конфигурация** | `.env` + `.env.example` обязательны |
-| **Логирование** | JSON-логи с входом/выходом каждого агента |
+- метаданные и зависимости объявлены в docstring;
+- класс содержит `Valves`, `on_startup`, `on_shutdown` и `pipe`;
+- manifold публикует модель `call-analytics`;
+- Pipeline извлекает HTTPS URL вложения и вызывает общий Analysis API;
+- результат форматируется в Markdown для чата.
 
----
+`Dockerfile.pipelines` добавляет Pipeline в официальный образ. `docker-compose.yml` подключает OpenWebUI к Pipelines как к OpenAI-compatible провайдеру.
 
-## Критерии оценки
+## Тестовые данные и WER
 
-| Критерий | Что проверяем | Баллы |
-|---|---|---|
-| Pipeline архитектура | Структура, разделение ответственности, Tools/Actions | **25** |
-| ASR качество | Точность (WER-таблица), диаризация, обработка ошибок, качество подборки тестовых данных | **20** |
-| Multi-Agent логика | Разделение агентов, качество промптов, результаты | **25** |
-| Код и архитектура | Читаемость, тесты, .env, JSON-логирование | **15** |
-| Документация | README: схема, инструкции, обоснование решений | **10** |
-| Живое демо | HTTPS, стабильность, отклик < 60 сек на файл до 5 мин | **5** |
-| **Итого** | | **100** |
+Данные синтезированы бесплатными русскими neural-голосами Edge TTS. Скрипт генерации находится в `scripts/generate_test_audio.py`.
 
-**Проходной балл: 65/100**
+| Файл | Формат | Частота | Длительность | Назначение |
+|---|---|---:|---:|---|
+| `call_credit_dialog.wav` | WAV | 16 kHz | ~2:50 | два голоса, кредитный диалог |
+| `card_block_8khz.wav` | WAV | 8 kHz | ~0:53 | телефонная полоса |
+| `transfer_complaint.mp3` | MP3 | 16 kHz | ~0:58 | перевод и жалоба |
+| `card_delivery.ogg` | OGG | 16 kHz | ~0:54 | доставка карточки |
+| `credit_early_repayment.wav` | WAV | 16 kHz | ~0:58 | досрочное погашение |
 
-### ⚡ Бонусные задания (+15 баллов)
+Результаты `faster-whisper medium`:
 
-- **(+5)** Real-time режим — WebSocket транскрибация с задержкой < 3 сек
-- **(+5)** Grafana-дашборд — метрики: количество звонков, quality_score, топ тематик
-- **(+5)** Агент трендов — анализирует несколько звонков, выявляет паттерны
+| Файл | WER |
+|---|---:|
+| `call_credit_dialog.wav` | 4,66% |
+| `card_block_8khz.wav` | 0,00% |
+| `transfer_complaint.mp3` | 0,00% |
+| `card_delivery.ogg` | 1,28% |
+| `credit_early_repayment.wav` | 2,44% |
 
-### 🚫 Автоматическая дисквалификация
+**Средний WER: 1,68%.** Полный воспроизводимый отчёт: [docs/wer-results.md](docs/wer-results.md).
 
-- Репозиторий приватный или недоступен
-- Живое демо недоступно (даём 2 попытки с интервалом 24 часа)
-- Отсутствует OpenWebUI Pipeline (замена на просто FastAPI — не принимается)
-- Использование чужого кода без указания источника
-- README только на английском без русской версии
+Это чистая синтетическая выборка. Цифры не являются оценкой качества на реальных звонках контакт-центра.
 
----
-
-## Рекомендуемый план работ
-
-| День | Этап | Что нужно сделать |
-|---|---|---|
-| **1** | Инфраструктура | Развернуть OpenWebUI локально, настроить LLM-бэкенд, создать базовый Pipeline, убедиться что чат работает |
-| **2** | ASR Pipeline | Интегрировать faster-whisper, загрузка аудио, базовая диаризация, структурированный транскрипт |
-| **3** | Агенты | Реализовать 4 агента (классификатор, качество, compliance, суммаризатор), настроить оркестрацию |
-| **4** | API + тесты | FastAPI эндпоинт, unit-тесты, интеграционные тесты, .env, JSON-логирование |
-| **5** | Деплой + документация | Публичный хост, README с архитектурной схемой, прогон тестовых данных, WER-таблица, финальная проверка |
-
----
-
-## Рекомендуемая структура репозитория
-
-```
-your-repo/
-├── pipeline.py                # Основной OpenWebUI Pipeline
-├── agents/
-│   ├── classifier.py
-│   ├── quality.py
-│   ├── compliance.py
-│   └── summarizer.py
-├── asr/
-│   ├── transcriber.py         # faster-whisper обёртка
-│   └── diarizer.py
-├── api/
-│   └── main.py                # FastAPI /analyze
-├── tests/
-│   ├── test_agents.py
-│   └── test_pipeline.py
-├── test_data/                 # Ваши тестовые аудио + эталонные транскрипты
-│   ├── call_dialog.wav
-│   ├── call_dialog.txt
-│   └── ...
-├── docker-compose.yml
-├── .env.example
-└── README.md                  # Ваша документация
-```
-
----
-
-### Минимальный скелет Pipeline класса
-
-Это не обязательный шаблон, а отправная точка. Можете отклониться — обоснуйте в README.
-
-```python
-class Pipeline:
-    class Valves(BaseModel):              # конфигурация через OpenWebUI UI
-        LLM_BASE_URL: str = "http://llm:8000/v1"
-        LLM_MODEL: str = "qwen2.5:7b"
-        WHISPER_MODEL: str = "medium"
-
-    async def on_startup(self):           # инициализация при запуске
-        self.transcriber = Transcriber(self.valves.WHISPER_MODEL)
-        self.agents = self._init_agents()
-
-    async def pipe(self, body, __user__=None):
-        audio_url = self._extract_audio(body)       # из сообщения пользователя
-        transcript = await self.transcriber.run(audio_url)
-        results = await self._run_agents(transcript)
-        return self._format_response(results)       # markdown для чата
-```
-
----
-
-## Тестовые данные
-
-**Поиск и подготовка тестовых данных — часть задания.** Умение найти или создать подходящие данные — базовый навык AI-инженера.
-
-### Требования к вашим тестовым данным
-
-Подготовьте **минимум 5 аудиофайлов** русской речи и включите их в свой репозиторий (папка `test_data/`) вместе с эталонными транскриптами:
-
-- Хотя бы один файл **8kHz** (телефонное качество) или прогнанный через телефонный кодек
-- Хотя бы один **диалог двух говорящих** (для проверки диаризации) длительностью 1+ минута
-- Общая длительность — не менее 5 минут
-
-### Где взять
-
-**Вариант A — Открытые датасеты:**
-- [Kaggle: Russian Open STT (phone calls)](https://www.kaggle.com/datasets/alexcumder/audiosets) — реальные телефонные звонки
-- [Golos](https://github.com/salute-developers/golos) — 1240 часов русской речи (SberDevices)
-- [Common Voice RU](https://commonvoice.mozilla.org/ru/datasets) — Mozilla
-- [Hugging Face: bond005/sberdevices_golos_10h_crowd](https://huggingface.co/datasets/bond005/sberdevices_golos_10h_crowd) и другие русские ASR-датасеты
-
-**Вариант B — Синтез диалога (для Multi-Agent демо обязательно):**
-
-Сгенерируйте звонок оператор/клиент 2–4 минуты по сценарию из [`docs/sample-dialog.md`](docs/sample-dialog.md):
+## Проверка
 
 ```bash
-pip install edge-tts
-edge-tts --voice ru-RU-SvetlanaNeural --text "..." --write-media operator.mp3   # оператор
-edge-tts --voice ru-RU-DmitryNeural  --text "..." --write-media client.mp3     # клиент
-# склейка с паузами — ffmpeg/pydub
+uv sync --extra dev --extra generation --extra evaluation --extra asr
+uv run pytest --cov=mtbank_ai
+docker compose config --quiet
+python -m compileall -q src pipeline.py scripts tests
 ```
 
-Или [Silero TTS](https://github.com/snakers4/silero-models) — натуральные русские голоса, работает офлайн.
+Локальный smoke-тест на Apple Silicon:
 
-Телефонное качество из любой записи: `ffmpeg -i in.wav -ar 8000 -acodec pcm_mulaw tel.wav`
+- 8 kHz, 53 секунды аудио: HTTP 200 за 22 секунды;
+- диалог, почти 3 минуты: HTTP 200 за 57,8 секунды;
+- оба запроса использовали `faster-whisper medium`, CPU INT8.
 
-### Что оцениваем
+## Безопасность
 
-Осмысленность выборки: разные форматы, sample rate, длительности, наличие диалога. Прогоните все свои файлы через ASR, посчитайте WER (`jiwer`) против эталонов и приложите таблицу к README.
+- принимаются только разрешённые расширения и ограниченный размер;
+- URL должен быть публичным HTTPS;
+- DNS проверяется до запроса, private, loopback и link-local адреса запрещены;
+- redirect при загрузке URL отключён;
+- временный файл удаляется в `finally`;
+- API-ключи читаются только из переменных окружения;
+- логи не содержат полного транскрипта и аудио.
 
----
+Для production нужны аутентификация, rate limiting, антивирусная проверка, объектное хранилище с TTL и повторная DNS-проверка непосредственно на транспортном уровне.
 
-## Как сдать работу
+## Ограничения
 
-Отправьте письмо на **azubik@mtbank.by** с темой:
+Базовая диаризация использует паузы, вопросы и фразы приветствия. Это не speaker verification и не production-замена pyannote. Поле `diarization` всегда раскрывает метод, confidence и ограничение.
 
+Free-tier сервер может иметь cold start. Модель загружается лениво, поэтому первый запрос медленнее последующих. Для production стоит вынести ASR на GPU worker и держать модель прогретой.
+
+## Структура
+
+```text
+src/mtbank_ai/
+├── agents/        # четыре агента и общий контракт
+├── api/           # FastAPI adapter
+├── asr/           # faster-whisper и basic diarization
+├── audio.py       # загрузка и SSRF-защита
+├── llm.py         # OpenAI-compatible JSON client
+├── service.py     # application use case
+└── supervisor.py  # parallel orchestration
+pipeline.py        # OpenWebUI Pipeline
+web/               # demo UI
+tests/             # unit и integration tests
+test_data/         # audio, references, ASR outputs
 ```
-ТЗ AI Engineer — [Ваше Имя Фамилия]
-```
 
-В письме обязательно укажите:
-1. 🔗 Ссылка на GitHub-репозиторий (публичный)
-2. 🌐 Ссылка на живое демо (HTTPS)
-3. 💬 Краткое описание архитектурных решений (3–5 предложений)
-4. ⏱️ Затраченное время (честно — помогает нам калибровать задание)
+## English summary
 
-**Срок:** 5 рабочих дней с момента получения ТЗ.  
-**Обратная связь:** в течение 3 рабочих дней после сдачи.  
-**Вопросы:** azubik@mtbank.by
+This repository implements a Russian call-centre analytics prototype for the MTBank AI Engineer assignment. It uses `faster-whisper medium`, basic role diarization, four validated analysis agents, FastAPI, OpenWebUI Pipelines, Ollama, and Docker Compose. The primary documentation is intentionally in Russian, as requested by the assignment.
 
----
-
-## FAQ
-
-**Q: Какую LLM использовать?**  
-A: Любую OpenAI-совместимую. Если нет GPU — Groq/Together/OpenRouter дают бесплатный tier. Обоснуйте выбор в README.
-
-**Q: Обязателен ли именно OpenWebUI?**  
-A: Да, это ключевое требование вакансии — мы используем OpenWebUI как основную платформу.
-
-**Q: Можно ли использовать LangGraph поверх Pipelines?**  
-A: Да, LangGraph для оркестрации агентов — хорошее решение. Покажите как он интегрируется с Pipeline.
-
-**Q: Куда деплоить демо?**  
-A: Любая публичная платформа: Hetzner, DigitalOcean, Render, Railway, Hugging Face Spaces. Главное — HTTPS и без VPN.
-
-**Q: Нужна ли реальная речь, или можно TTS?**  
-A: TTS достаточно для демо. Главное — показать что система работает на русском языке.
-
-
+Assignment template: [ZubikIT/mtbank-ai-hiring](https://github.com/ZubikIT/mtbank-ai-hiring). The implementation in this repository was developed as an independent submission rather than a fork.

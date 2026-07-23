@@ -1,0 +1,79 @@
+name: mtbank-call-analytics
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      LLM_BASE_URL: http://ollama:11434/v1
+    ports:
+      - "8000:8000"
+    volumes:
+      - whisper-models:/home/appuser/.cache/huggingface
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  ollama-model:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["ollama pull qwen2.5:3b"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+  pipelines:
+    build:
+      context: .
+      dockerfile: Dockerfile.pipelines
+    environment:
+      PIPELINES_API_KEY: ${PIPELINES_API_KEY:-change-me}
+      ANALYSIS_API_URL: http://api:8000
+    ports:
+      - "9099:9099"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    environment:
+      OPENAI_API_BASE_URL: http://pipelines:9099
+      OPENAI_API_KEY: ${PIPELINES_API_KEY:-change-me}
+      WEBUI_SECRET_KEY: ${OPENWEBUI_SECRET_KEY:-change-me-too}
+      ENABLE_OLLAMA_API: "false"
+      ENABLE_SIGNUP: "false"
+    ports:
+      - "3000:8080"
+    volumes:
+      - open-webui-data:/app/backend/data
+    depends_on:
+      pipelines:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  whisper-models:
+  ollama-data:
+  open-webui-data:
+
