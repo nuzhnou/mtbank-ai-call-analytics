@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -17,7 +18,7 @@ from mtbank_ai.logging import configure_logging, get_logger
 from mtbank_ai.schemas import AnalysisResult, HealthResponse
 from mtbank_ai.settings import get_settings
 
-WEB_DIR = Path(__file__).resolve().parents[3] / "web"
+WEB_DIR = Path(os.getenv("WEB_DIR", Path.cwd() / "web")).resolve()
 
 
 @asynccontextmanager
@@ -95,4 +96,3 @@ async def analyze(
     finally:
         if path is not None:
             path.unlink(missing_ok=True)
-
