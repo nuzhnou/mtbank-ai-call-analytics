@@ -68,6 +68,12 @@ Fallback нужен для отказоустойчивости и тестов.
 
 ## Быстрый старт
 
+### Публичное демо
+
+[mtbank-ai-call-analytics.onrender.com](https://mtbank-ai-call-analytics.onrender.com)
+
+Демо работает на бесплатном Render instance и поэтому может просыпаться до 50 секунд. Чтобы уложиться в 512 МБ RAM, публичный стенд использует `Whisper tiny`; локальная WER-оценка и основной Docker Compose используют требуемый `faster-whisper medium`.
+
 ### Полный стек: OpenWebUI + Pipelines + Whisper + Ollama
 
 ```bash
