@@ -8,6 +8,8 @@ const result = document.querySelector("#result");
 fetch("/health")
   .then((response) => response.json())
   .then((data) => {
+    document.querySelector("#asr-model").textContent =
+      `Whisper ${data.whisper_model}`;
     document.querySelector("#system-mode").textContent =
       `${data.asr_backend} · ${data.llm_model}`;
   })
@@ -78,4 +80,3 @@ function renderResult(data) {
   result.hidden = false;
   result.scrollIntoView({ behavior: "smooth", block: "start" });
 }
-
